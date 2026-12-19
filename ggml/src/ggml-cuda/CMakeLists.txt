@@ -194,6 +194,12 @@ if (CUDAToolkit_FOUND)
 
     set(CUDA_FLAGS -use_fast_math -extended-lambda)
 
+    if (GGML_CUDA_SM75_OPT)
+        # Single-architecture Turing (sm_75) tuning: enable full NVCC/PTXAS optimization
+        # and extra device vectorization for 128-bit global loads/stores.
+        list(APPEND CUDA_FLAGS -O3 --extra-device-vectorization -Xptxas=-O3)
+    endif()
+
     if (GGML_CUDA_DEBUG)
         list(APPEND CUDA_FLAGS -lineinfo)
         add_compile_definitions(GGML_CUDA_DEBUG)

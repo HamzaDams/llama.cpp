@@ -1,0 +1,44 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "rtx2080ti-sm75",
+      "displayName": "RTX 2080 Ti (Turing sm_75, Windows x64, Ninja)",
+      "description": "Single-arch native sm_75 CUDA build tuned for RTX 2080 Ti (11 GB GDDR6, 68 SMs) + i9-9900K (AVX2/FMA).",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-rtx2080ti",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "GGML_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "75",
+        "GGML_CUDA_SM75_OPT": "ON",
+        "GGML_CUDA_GRAPHS": "ON",
+        "GGML_CUDA_FORCE_MMQ": "ON",
+        "GGML_CUDA_FA": "ON",
+        "GGML_CUDA_FA_QUANTS": "q4_0-q4_0;q8_0-q8_0;f16-f16;q8_0-q4_0",
+        "GGML_CUDA_NO_PEER_COPY": "ON",
+        "GGML_CUDA_NCCL": "OFF",
+        "GGML_NATIVE": "ON",
+        "GGML_LTO": "ON",
+        "LLAMA_BUILD_TESTS": "OFF",
+        "LLAMA_BUILD_EXAMPLES": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "rtx2080ti-sm75",
+      "configurePreset": "rtx2080ti-sm75",
+      "targets": [
+        "llama-server",
+        "llama-bench",
+        "llama-cli"
+      ]
+    }
+  ]
+}
