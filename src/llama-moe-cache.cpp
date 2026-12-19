@@ -1678,7 +1678,7 @@ struct llama_moe_cache::impl {
                             seismic_prefetch_k = std::max<int32_t>(n_expert_used, 8);
                         }
                         if (use_pred) {
-                            moe_predictor = std::make_unique<llama_moe_predictor>((int32_t) layers.size(), n_expert, 16);
+                            moe_predictor = std::make_unique<llama_moe_predictor>((int32_t) layers.size(), (int32_t) model.hparams.n_expert, 16);
                             seismic_cached_layers.clear();
                             for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
                                 if (layers[il].ig >= 0 && groups[layers[il].ig].n_slots > 0 && groups[layers[il].ig].host) {

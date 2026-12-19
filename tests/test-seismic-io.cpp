@@ -60,9 +60,11 @@ static void test_direct_io_bit_exact() {
     assert(!sf.pread_exact(total_size, 1, tmp));
     assert(!sf.pread_exact(total_size - 4, 8, tmp));
 
+    const bool was_direct = sf.has_direct_io();
+    const size_t align = sf.alignment();
     sf.close();
     std::printf("[PASS] test_direct_io_bit_exact (direct=%s, align=%zu, %zu spans verified bit-exact)\n",
-        sf.has_direct_io() ? "on" : "fallback", sf.alignment(), spans.size());
+        was_direct ? "on" : "fallback", align, spans.size());
 }
 
 static void test_priority_and_epoch_cancel() {
