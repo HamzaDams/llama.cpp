@@ -11,7 +11,17 @@
 
 namespace ggml_cuda_gated_delta_net_mma {
 constexpr int D = 128;
-using bf16      = nv_bfloat16;
+
+#if defined(TURING_MMA_AVAILABLE) && !defined(AMPERE_MMA_AVAILABLE) && !defined(GGML_USE_HIP)
+#define GGML_GDN_MMA_FP16 1
+using mma_elem  = half;
+using mma_elem2 = half2;
+static __device__ __forceinline__ float elem2float(mma_elem v) { return __half2float(v); }
+#else
+using mma_elem  = nv_bfloat16;
+using mma_elem2 = nv_bfloat162;
+static __device__ __forceinline__ float elem2float(mma_elem v) { return __bfloat162float(v); }
+#endif
 
 template <int R, int C> struct matrix {
 #ifdef GGML_USE_HIP
@@ -19,13 +29,13 @@ template <int R, int C> struct matrix {
 #else
     static constexpr int alloc = C;
 #endif // GGML_USE_HIP
-    bf16 hi[R * alloc], lo[R * alloc];
+    mma_elem hi[R * alloc], lo[R * alloc];
 
     static __device__ __forceinline__ int index(int r, int c) {
 #ifdef GGML_USE_HIP
         return r * alloc + c;
 #else
-        return 2 * ggml_cuda_mma::swizzle<C / 2, nv_bfloat162>(r * (C / 2) + c / 2, r) + c % 2;
+        return 2 * ggml_cuda_mma::swizzle<C / 2, mma_elem2>(r * (C / 2) + c / 2, r) + c % 2;
 #endif // GGML_USE_HIP
     }
 
@@ -33,6 +43,15 @@ template <int R, int C> struct matrix {
 #ifdef GGML_USE_MUSA
         store(r, c, x.x);
         store(r, c + 1, x.y);
+#elif defined(GGML_GDN_MMA_FP16)
+        const int    i                       = index(r, c);
+        const float2 xc                      = make_float2(fminf(fmaxf(x.x, -65504.0f), 65504.0f),
+                                                           fminf(fmaxf(x.y, -65504.0f), 65504.0f));
+        const half2  h                       = __float22half2_rn(xc);
+        const float2 rounded                 = __half22float2(h);
+        *reinterpret_cast<half2 *>(hi + i)   = h;
+        *reinterpret_cast<half2 *>(lo + i)   =
+            __float22half2_rn(make_float2(xc.x - rounded.x, xc.y - rounded.y));
 #else
         const int    i                            = index(r, c);
         const auto   h                            = __float22bfloat162_rn(x);
@@ -44,10 +63,17 @@ template <int R, int C> struct matrix {
     }
 
     __device__ __forceinline__ void store(int r, int c, float x) {
-        const int  i = index(r, c);
-        const bf16 h = __float2bfloat16(x);
-        hi[i]        = h;
-        lo[i]        = __float2bfloat16(x - __bfloat162float(h));
+        const int i = index(r, c);
+#if defined(GGML_GDN_MMA_FP16)
+        const float xc = fminf(fmaxf(x, -65504.0f), 65504.0f);
+        const half  h  = __float2half_rn(xc);
+        hi[i]          = h;
+        lo[i]          = __float2half_rn(xc - __half2float(h));
+#else
+        const mma_elem h = __float2bfloat16(x);
+        hi[i]            = h;
+        lo[i]            = __float2bfloat16(x - __bfloat162float(h));
+#endif
     }
 };
 
@@ -66,7 +92,7 @@ template <int C, int V> struct alignas(128) shared {
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
 
-#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
+#if defined(TURING_MMA_AVAILABLE) || defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 using namespace ggml_cuda_mma;
 #ifdef GGML_USE_HIP
 using acc    = tile<16, 16, float, DATA_LAYOUT_J_MAJOR>;
@@ -74,14 +100,14 @@ using a_tile = tile<16, 8, nv_bfloat162, get_input_data_layout()>;
 using b_tile = a_tile;
 #else
 using acc    = tile<16, 8, float>;
-using a_tile = tile<16, 8, nv_bfloat162>;
-using b_tile = tile<8, 8, nv_bfloat162>;
+using a_tile = tile<16, 8, mma_elem2>;
+using b_tile = tile<8, 8, mma_elem2>;
 #endif // GGML_USE_HIP
 
 template <class tile_t, bool TRANS, int R, int C>
 __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col, bool low) {
-    tile_t       t;
-    const bf16 * data = low ? m.lo : m.hi;
+    tile_t           t;
+    const mma_elem * data = low ? m.lo : m.hi;
 #ifdef GGML_USE_HIP
 #ifdef AMD_MFMA_AVAILABLE
     if constexpr (!TRANS) {
@@ -109,7 +135,7 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
     }
 #endif // AMD_MFMA_AVAILABLE
 #else
-    const auto * packed = reinterpret_cast<const nv_bfloat162 *>(data);
+    const auto * packed = reinterpret_cast<const mma_elem2 *>(data);
     if constexpr (TRANS) {
         load_ldmatrix_trans_swizzled<C / 2>(t, packed, col * (C / 2) + row / 2);
     } else {
@@ -146,14 +172,14 @@ template <int R, int C> __device__ __forceinline__ void store(matrix<R, C> & m, 
     }
 #endif // GGML_USE_HIP
 }
-#endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
+#endif // defined(TURING_MMA_AVAILABLE) || defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 
 // Each block owns V independent value columns and advances by C tokens.
-// Keep recurrent state in FP32; pack high/residual BF16 operands inside the block.
+// Keep recurrent state in FP32; pack high/residual BF16/FP16 operands inside the block.
 // T: type of q, k and v
 template <typename T, int C, int V, int BLOCKS = 1>
 static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_mma_args<T> a) {
-#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
+#if defined(TURING_MMA_AVAILABLE) || defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(256 % warp_size == 0, "block must span a whole number of waves");
     constexpr int warps = 256 / warp_size;
@@ -383,7 +409,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             const int t = i / V;
             const int v = i % V;
             const int j = s.scratch.solved.index(t, v);
-            const float x = __bfloat162float(s.scratch.solved.hi[j]) + __bfloat162float(s.scratch.solved.lo[j]);
+            const float x = elem2float(s.scratch.solved.hi[j]) + elem2float(s.scratch.solved.lo[j]);
             s.delta.store(t, v, x * expf(s.prefix[valid - 1] - s.prefix[t]));
         }
         __syncthreads();
@@ -476,6 +502,10 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     GGML_UNUSED_VARS(info);
     return gdn_path::ar;
 #else
+    // Turing (sm_75): FP16 Tensor-Core hi+lo MMA path (64 KB shared mem limit -> V=32, 1 block/SM).
+    if (info.cc == GGML_CUDA_CC_TURING && turing_mma_available(info.cc)) {
+        return init<T, 16, 32, 1>(device) ? gdn_path::slice32_one_block : gdn_path::ar;
+    }
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
     if (!ampere_mma_available(info.cc) ||
         (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&

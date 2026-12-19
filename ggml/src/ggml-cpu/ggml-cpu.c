@@ -1284,6 +1284,18 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                 //}
 
+#if defined(__AVX2__)
+                if (type == GGML_TYPE_IQ2_XXS && num_rows_per_vec_dot == 1) {
+                    const int64_t ir0_lim = MIN(iir0 + blck_0_split, ir0_end_split);
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 4 <= ir0_lim; ir0 += 4) {
+                        ggml_vec_dot_iq2_xxs_q8_K_4rows(ne00, &tmp[ir0 - iir0], src0_row + ir0 * nb01, nb01, src1_col);
+                    }
+                    for (; ir0 < ir0_lim; ++ir0) {
+                        vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_row + ir0 * nb01, 0, src1_col, 0, 1);
+                    }
+                } else
+#endif
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0_split && ir0 < ir0_end_split; ++ir0) {
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
@@ -1657,6 +1669,18 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
                 char * dst_col = (char *) dst->data + (i1*nb1 + i2*nb2);
 
+#if defined(__AVX2__)
+                if (type == GGML_TYPE_IQ2_XXS) {
+                    const int64_t ir0_lim = MIN(iir0 + blck_0, ir0_end);
+                    int64_t ir0 = iir0;
+                    for (; ir0 + 4 <= ir0_lim; ir0 += 4) {
+                        ggml_vec_dot_iq2_xxs_q8_K_4rows(ne00, &tmp[ir0 - iir0], src0_cur + ir0*nb01, nb01, src1_col);
+                    }
+                    for (; ir0 < ir0_lim; ++ir0) {
+                        vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                    }
+                } else
+#endif
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }

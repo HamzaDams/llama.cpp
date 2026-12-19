@@ -9,6 +9,9 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -906,12 +909,17 @@ struct llama_mmap::impl {
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
         const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
-llama_mmap::~llama_mmap() = default;
+llama_mmap::~llama_mmap() {
+    llama_prefetch_wait();
+}
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
-void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::unmap_fragment(size_t first, size_t last) {
+    llama_prefetch_wait();
+    pimpl->unmap_fragment(first, last);
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
@@ -1062,7 +1070,7 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
-void llama_prefetch(llama_memory_ranges mr) {
+static void llama_prefetch_sync(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {
         return;
@@ -1137,4 +1145,94 @@ void llama_prefetch(llama_memory_ranges mr) {
 #else
     GGML_UNUSED(mr);
 #endif
+}
+
+namespace {
+
+struct llama_async_prefetcher {
+    std::mutex              mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    llama_memory_ranges     pending;
+    bool                    busy    = false;
+    bool                    stop    = false;
+    bool                    started = false;
+    std::thread             worker;
+
+    void ensure_started_locked() {
+        if (!started) {
+            started = true;
+            worker = std::thread([this] { run(); });
+        }
+    }
+
+    void run() {
+        for (;;) {
+            llama_memory_ranges batch;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv_work.wait(lock, [this] { return stop || !pending.empty(); });
+                if (stop && pending.empty()) {
+                    return;
+                }
+                batch.swap(pending);
+                busy = true;
+            }
+            llama_prefetch_sync(std::move(batch));
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                busy = false;
+            }
+            cv_done.notify_all();
+        }
+    }
+
+    void submit(llama_memory_ranges && mr) {
+        if (mr.empty()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (stop) {
+                return;
+            }
+            ensure_started_locked();
+            // Keep only the most recent prefetch batch so stale prefetches never queue up
+            pending = std::move(mr);
+        }
+        cv_work.notify_one();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lock(mtx);
+        pending.clear();
+        cv_done.wait(lock, [this] { return !busy && pending.empty(); });
+    }
+
+    ~llama_async_prefetcher() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+            pending.clear();
+        }
+        cv_work.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+llama_async_prefetcher & get_async_prefetcher() {
+    static llama_async_prefetcher instance;
+    return instance;
+}
+
+} // namespace
+
+void llama_prefetch(llama_memory_ranges mr) {
+    get_async_prefetcher().submit(std::move(mr));
+}
+
+void llama_prefetch_wait() {
+    get_async_prefetcher().wait();
 }

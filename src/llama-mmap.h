@@ -87,5 +87,8 @@ struct llama_memory_range {
 
 using llama_memory_ranges = std::vector<llama_memory_range>;
 
-// Prefetch the host pages covering these memory ranges.
+// Prefetch the host pages covering these memory ranges asynchronously.
 void llama_prefetch(llama_memory_ranges mr);
+
+// Wait for any in-flight asynchronous prefetch to finish (called before unmapping).
+void llama_prefetch_wait();

@@ -2017,6 +2017,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
+    // per-sequence adaptive draft budget (EMA acceptance rate)
+    std::vector<float>              ema_accept;
+    std::vector<int32_t>            last_n_drafted;
+
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2095,6 +2099,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
         i_batch_end.assign(n_seq, -1);
+
+        ema_accept.assign(n_seq, 0.75f);
+        last_n_drafted.assign(n_seq, 0);
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
@@ -2307,6 +2314,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<int>  eff_n_max(n_seq, params.n_max);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2314,6 +2322,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!dp.drafting) {
                 continue;
             }
+
+            // Adaptive expert-budget cap: avoid verifying long speculative batches
+            // when recent acceptance is low (protects CPU-offloaded MoE bandwidth).
+            int cap = params.n_max;
+            if (cap >= 3) {
+                if (ema_accept[seq_id] < 0.30f) {
+                    cap = std::max(params.n_min, 1);
+                } else if (ema_accept[seq_id] < 0.55f) {
+                    cap = std::max(params.n_min, 2);
+                }
+            } else if (cap == 2 && ema_accept[seq_id] < 0.25f) {
+                cap = std::max(params.n_min, 1);
+            }
+            eff_n_max[seq_id] = cap;
 
             n_drafting++;
             drafting[seq_id] = true;
@@ -2393,8 +2415,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // Adaptive confidence gate: keep step 0 at params.p_min, and tighten
+                // progressively for deeper steps so uncertain tokens don't bloat MoE verification.
+                const float step_p_min = (i == 0)
+                    ? params.p_min
+                    : std::max(params.p_min, std::min(0.92f,
+                          0.45f + 0.15f * (float) i + (ema_accept[seq_id] < 0.50f ? 0.15f : 0.0f)));
+                if (cur_p->data[0].p < step_p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2412,7 +2439,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (eff_n_max[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2462,12 +2489,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            last_n_drafted[seq_id] = (int32_t) dp.result->size();
         }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (last_n_drafted[seq_id] > 0) {
+            const float rate = std::min(1.0f, (float) n_accepted / (float) last_n_drafted[seq_id]);
+            ema_accept[seq_id] = 0.80f * ema_accept[seq_id] + 0.20f * rate;
+            last_n_drafted[seq_id] = 0;
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
