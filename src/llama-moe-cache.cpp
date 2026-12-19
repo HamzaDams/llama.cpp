@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-seismic-io.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -1166,6 +1167,17 @@ struct llama_moe_cache::impl {
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
+
+    // Seismic-style direct uncached 3-tier I/O engine + online inter-layer MoE predictor
+    std::unique_ptr<llama_seismic_io>    seismic_io;
+    std::unique_ptr<llama_moe_predictor> moe_predictor;
+    std::vector<int32_t>                 seismic_cached_layers;
+    std::vector<int32_t>                 seismic_pred_1;
+    std::vector<int32_t>                 seismic_pred_2;
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> seismic_held_bufs;
+    uint64_t                             seismic_token_seq  = 0;
+    int32_t                              seismic_last_il    = -1;
+    int32_t                              seismic_prefetch_k = 8;
     std::vector<uint8_t> staging; // see read_upload
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
@@ -1572,15 +1584,21 @@ struct llama_moe_cache::impl {
                     experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
                 }
             }
+            const char * env_seismic_io = getenv("LLAMA_SEISMIC_IO");
+            const bool force_seismic_on  = env_seismic_io != nullptr && *env_seismic_io != '\0' && atoi(env_seismic_io) != 0;
+            const bool force_seismic_off = env_seismic_io != nullptr && *env_seismic_io != '\0' && atoi(env_seismic_io) == 0;
+
             const size_t mem_before = llama_moe_cache_mem_available();
             size_t newly_pinned = 0;
-            for (const auto & [reg, experts] : reg_experts) {
-                newly_pinned += pins.pin(model, reg, experts, mappings);
+            if (!force_seismic_on) {
+                for (const auto & [reg, experts] : reg_experts) {
+                    newly_pinned += pins.pin(model, reg, experts, mappings);
+                }
             }
 
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
             // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
-            // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
+            // LLAMA_MOE_CACHE_DIRECT_IO=0/1 or LLAMA_SEISMIC_IO=0/1 turns it off/on
             size_t mapped = 0;
             for (const layer & l : layers) {
                 for (const ggml_tensor * t : l.experts) {
@@ -1610,10 +1628,68 @@ struct llama_moe_cache::impl {
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
+                const bool use_seismic = force_seismic_on || (!force_seismic_off && direct_io);
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
-                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
-                if (direct_io) {
+                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0,
+                    (direct_io || use_seismic) ? "on" : "off",
+                    force_seismic_on ? " (LLAMA_SEISMIC_IO)" : (env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : ""));
+
+                if (use_seismic) {
+                    llama_seismic_io_config scfg;
+                    const char * env_threads = getenv("LLAMA_SEISMIC_THREADS");
+                    if (env_threads != nullptr && *env_threads != '\0') {
+                        scfg.n_threads = std::max(1, std::min(16, atoi(env_threads)));
+                    }
+                    size_t ram_mib = 512;
+                    const char * env_ram_mib = getenv("LLAMA_SEISMIC_RAM_MIB");
+                    if (env_ram_mib != nullptr && *env_ram_mib != '\0') {
+                        ram_mib = (size_t) std::max(0, atoi(env_ram_mib));
+                    } else if (mem_avail > 0) {
+                        const size_t safe_mib = (mem_avail / (1024 * 1024)) / 3;
+                        ram_mib = std::min<size_t>(ram_mib, std::max<size_t>(64, safe_mib));
+                    }
+                    scfg.ram_cache_bytes = ram_mib * 1024ull * 1024ull;
+
+                    seismic_io = std::make_unique<llama_seismic_io>(scfg);
+                    int32_t n_reg = 0;
+                    for (const auto & m : mappings) {
+                        if (seismic_io->register_file(m.path, (const uint8_t *) m.addr, m.size) >= 0) {
+                            n_reg++;
+                        }
+                    }
+                    if (n_reg == 0) {
+                        seismic_io.reset();
+                    } else {
+                        const auto pr = seismic_io->get_last_probe();
+                        if (pr.ok) {
+                            LLAMA_LOG_INFO("llama_seismic_io: NVMe probe: %.2f GB/s, %.0f us avg latency (direct=%s, align=%zu B, %d threads, Tier-2 RAM=%zu MiB)\n",
+                                pr.throughput_gb, pr.avg_latency_us, pr.direct_io ? "on" : "off", pr.alignment, scfg.n_threads, ram_mib);
+                        } else {
+                            LLAMA_LOG_INFO("llama_seismic_io: active (%d files, %d threads, Tier-2 RAM=%zu MiB)\n",
+                                n_reg, scfg.n_threads, ram_mib);
+                        }
+
+                        const char * env_pred = getenv("LLAMA_SEISMIC_PREDICT");
+                        const bool use_pred = (env_pred == nullptr || *env_pred == '\0' || atoi(env_pred) != 0);
+                        const char * env_k = getenv("LLAMA_SEISMIC_PREFETCH_K");
+                        if (env_k != nullptr && *env_k != '\0') {
+                            seismic_prefetch_k = std::max(1, std::min(32, atoi(env_k)));
+                        } else {
+                            seismic_prefetch_k = std::max<int32_t>(n_expert_used, 8);
+                        }
+                        if (use_pred) {
+                            moe_predictor = std::make_unique<llama_moe_predictor>((int32_t) layers.size(), n_expert, 16);
+                            seismic_cached_layers.clear();
+                            for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
+                                if (layers[il].ig >= 0 && groups[layers[il].ig].n_slots > 0 && groups[layers[il].ig].host) {
+                                    seismic_cached_layers.push_back(il);
+                                }
+                            }
+                            LLAMA_LOG_INFO("llama_seismic_io: predictive MoE prefetcher on (%zu cached layers, top-%d lookahead)\n",
+                                seismic_cached_layers.size(), seismic_prefetch_k);
+                        }
+                    }
+                } else if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
                         if (d.host_bytes > 0) {
@@ -2491,6 +2567,62 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
+        // Previous async uploads have completed on 'backend'; safe to release held RAM-tier buffers
+        seismic_held_bufs.clear();
+
+        if (seismic_io) {
+            if (il <= seismic_last_il) {
+                seismic_token_seq++;
+                if (moe_predictor) {
+                    moe_predictor->reset_sequence();
+                }
+            }
+            seismic_last_il = il;
+            const uint64_t cur_epoch = (seismic_token_seq << 16) | (uint64_t) (uint32_t) il;
+            seismic_io->advance_epoch(cur_epoch);
+
+            if (moe_predictor) {
+                moe_predictor->observe(il, ids.data(), ids.size());
+
+                // Find next 2 cached MoE layers after 'il'
+                auto it_next = std::upper_bound(seismic_cached_layers.begin(), seismic_cached_layers.end(), il);
+                const int32_t il_next1 = (it_next != seismic_cached_layers.end()) ? *it_next : -1;
+                const int32_t il_next2 = (il_next1 >= 0 && (it_next + 1) != seismic_cached_layers.end()) ? *(it_next + 1) : -1;
+
+                auto dispatch_layer_prefetch = [&](int32_t target_il, const std::vector<int32_t> & preds) {
+                    const layer & tl = layers[target_il];
+                    const group & tg = groups[tl.ig];
+                    const int32_t tpil = tl.phys_il >= 0 ? tl.phys_il : target_il;
+                    const uint64_t deadline = (seismic_token_seq << 16) | (uint64_t) (uint32_t) target_il;
+                    for (int32_t e : preds) {
+                        if (e < 0 || e >= tg.lru.n_expert) {
+                            continue;
+                        }
+                        if (tg.lru.slot_map[tpil][e] != tg.lru.empty) {
+                            continue; // already hot in Tier-1 VRAM cache
+                        }
+                        for (const ggml_tensor * tw : tl.experts) {
+                            const size_t esz = tw->nb[2];
+                            int32_t fid = -1;
+                            uint64_t foff = 0;
+                            if (seismic_io->resolve_mmap((const uint8_t *) tw->data + (size_t) e * esz, esz, fid, foff)) {
+                                seismic_io->prefetch_async(fid, foff, esz, LLAMA_SEISMIC_PRIO_SPECULATIVE, deadline);
+                            }
+                        }
+                    }
+                };
+
+                if (il_next1 >= 0) {
+                    moe_predictor->predict(il, ids.data(), ids.size(), il_next1, seismic_prefetch_k, seismic_pred_1, true);
+                    dispatch_layer_prefetch(il_next1, seismic_pred_1);
+                    if (il_next2 >= 0 && !seismic_pred_1.empty()) {
+                        moe_predictor->predict(il_next1, seismic_pred_1.data(), seismic_pred_1.size(), il_next2, std::max(1, seismic_prefetch_k / 2), seismic_pred_2, false);
+                        dispatch_layer_prefetch(il_next2, seismic_pred_2);
+                    }
+                }
+            }
+        }
+
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
@@ -2518,23 +2650,58 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // pre-dispatch all current-layer misses at URGENT priority in parallel across NVMe worker threads
+        if (seismic_io && g.host && !fills.empty()) {
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                if (pins.has(w)) {
+                    continue;
+                }
+                const size_t expert_size = w->nb[2];
+                for (const auto & f : fills) {
+                    const uint8_t * src = (const uint8_t *) w->data + (size_t) f.expert * expert_size;
+                    int32_t fid = -1;
+                    uint64_t foff = 0;
+                    if (seismic_io->resolve_mmap(src, expert_size, fid, foff)) {
+                        seismic_io->prefetch_async(fid, foff, expert_size, LLAMA_SEISMIC_PRIO_URGENT, 0);
+                    }
+                }
+            }
+        }
+
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
-            const bool use_reader    = reader && !pins.has(w);
+            const bool use_seismic_r = seismic_io && !pins.has(w);
+            const bool use_reader    = !use_seismic_r && reader && !pins.has(w);
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
-                    n++;
+                if (!use_seismic_r) {
+                    while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                        n++;
+                    }
                 }
                 if (!g.host) {
                     read_upload(w, fills[i].expert*expert_size, bank, fills[i].slot*expert_size, n*expert_size);
                 } else {
                     const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
-                    if (use_reader) {
+                    if (use_seismic_r) {
+                        int32_t fid = -1;
+                        uint64_t foff = 0;
+                        std::shared_ptr<const std::vector<uint8_t>> buf;
+                        if (seismic_io->resolve_mmap(src, expert_size, fid, foff)) {
+                            buf = seismic_io->read_urgent(fid, foff, expert_size);
+                        }
+                        if (buf) {
+                            ggml_backend_tensor_set_async(backend, bank, buf->data(), fills[i].slot*expert_size, expert_size);
+                            seismic_held_bufs.push_back(std::move(buf));
+                        } else {
+                            ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, expert_size);
+                        }
+                    } else if (use_reader) {
                         uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                     } else {
                         ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
@@ -2881,6 +3048,33 @@ struct llama_moe_cache::impl {
         }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        }
+        if (seismic_io) {
+            const auto st = seismic_io->get_stats();
+            const auto pr = seismic_io->get_last_probe();
+            LLAMA_LOG_INFO("llama_seismic_io: direct I/O = %.2f MiB, urgent = %llu, ram_hits = %llu, demand_misses = %llu, spec_prefetch = %llu, spec_hits = %llu, stale_cancelled = %llu, errors = %llu, ram_used = %.1f/%.1f MiB\n",
+                st.direct_bytes_read / 1024.0 / 1024.0,
+                (unsigned long long) st.urgent_reads,
+                (unsigned long long) st.ram_tier_hits,
+                (unsigned long long) st.demand_misses,
+                (unsigned long long) st.speculative_prefetches,
+                (unsigned long long) st.speculative_hits,
+                (unsigned long long) st.stale_cancelled,
+                (unsigned long long) st.read_errors,
+                st.ram_cache_used_bytes / 1024.0 / 1024.0,
+                st.ram_cache_cap_bytes / 1024.0 / 1024.0);
+            if (pr.ok) {
+                LLAMA_LOG_INFO("llama_seismic_io: startup NVMe probe = %.2f GB/s (%.0f us avg latency, direct=%s)\n",
+                    pr.throughput_gb, pr.avg_latency_us, pr.direct_io ? "on" : "off");
+            }
+        }
+        if (moe_predictor) {
+            const auto ps = moe_predictor->get_stats();
+            LLAMA_LOG_INFO("llama_moe_predictor: layers = %llu, predictions = %llu/%llu (hit rate = %.2f%%)\n",
+                (unsigned long long) ps.layers_observed,
+                (unsigned long long) ps.predictions_hit,
+                (unsigned long long) ps.predictions_total,
+                ps.hit_rate());
         }
         for (const device & d : devices) {
             if (d.borrow.ig >= 0) {
