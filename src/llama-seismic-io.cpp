@@ -342,7 +342,7 @@ std::wstring utf8_to_wide(const std::string & s) {
     if (n <= 0) {
         return {};
     }
-    std::wstring w((size_t) n, L' ');
+    std::wstring w((size_t) n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), w.data(), n);
     return w;
 }
