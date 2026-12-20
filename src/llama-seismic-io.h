@@ -42,7 +42,8 @@ public:
         int32_t target_layer,
         int32_t k_pred,
         std::vector<int32_t> & out_experts,
-        bool record_for_eval = true);
+        bool record_for_eval = true,
+        int32_t k_eval = 0);
 
     // Reset token-level sequence state (e.g. start of a new forward pass).
     void reset_sequence();

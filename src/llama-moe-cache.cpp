@@ -1675,7 +1675,7 @@ struct llama_moe_cache::impl {
                         if (env_k != nullptr && *env_k != '\0') {
                             seismic_prefetch_k = std::max(1, std::min(32, atoi(env_k)));
                         } else {
-                            seismic_prefetch_k = std::max<int32_t>(n_expert_used, 8);
+                            seismic_prefetch_k = 4; // top-4 predicted VRAM misses per lookahead layer
                         }
                         if (use_pred) {
                             moe_predictor = std::make_unique<llama_moe_predictor>((int32_t) layers.size(), (int32_t) model.hparams.n_expert, 16);
@@ -2589,35 +2589,49 @@ struct llama_moe_cache::impl {
                 const int32_t il_next1 = (it_next != seismic_cached_layers.end()) ? *it_next : -1;
                 const int32_t il_next2 = (il_next1 >= 0 && (it_next + 1) != seismic_cached_layers.end()) ? *(it_next + 1) : -1;
 
-                auto dispatch_layer_prefetch = [&](int32_t target_il, const std::vector<int32_t> & preds) {
+                auto dispatch_layer_prefetch = [&](int32_t target_il, const std::vector<int32_t> & candidates, int32_t max_misses) {
                     const layer & tl = layers[target_il];
                     const group & tg = groups[tl.ig];
                     const int32_t tpil = tl.phys_il >= 0 ? tl.phys_il : target_il;
                     const uint64_t deadline = (seismic_token_seq << 16) | (uint64_t) (uint32_t) target_il;
-                    for (int32_t e : preds) {
+                    int32_t dispatched = 0;
+                    for (int32_t e : candidates) {
+                        if (dispatched >= max_misses) {
+                            break;
+                        }
                         if (e < 0 || e >= tg.lru.n_expert) {
                             continue;
                         }
                         if (tg.lru.slot_map[tpil][e] != tg.lru.empty) {
                             continue; // already hot in Tier-1 VRAM cache
                         }
+                        bool any_enqueued = false;
                         for (const ggml_tensor * tw : tl.experts) {
                             const size_t esz = tw->nb[2];
                             int32_t fid = -1;
                             uint64_t foff = 0;
                             if (seismic_io->resolve_mmap((const uint8_t *) tw->data + (size_t) e * esz, esz, fid, foff)) {
-                                seismic_io->prefetch_async(fid, foff, esz, LLAMA_SEISMIC_PRIO_SPECULATIVE, deadline);
+                                if (!seismic_io->is_cached(fid, foff, esz)) {
+                                    seismic_io->prefetch_async(fid, foff, esz, LLAMA_SEISMIC_PRIO_SPECULATIVE, deadline);
+                                    any_enqueued = true;
+                                }
                             }
+                        }
+                        if (any_enqueued) {
+                            dispatched++;
                         }
                     }
                 };
 
                 if (il_next1 >= 0) {
-                    moe_predictor->predict(il, ids.data(), ids.size(), il_next1, seismic_prefetch_k, seismic_pred_1, true);
-                    dispatch_layer_prefetch(il_next1, seismic_pred_1);
+                    const int32_t k_cand = std::min<int32_t>(64, groups[layers[il_next1].ig].lru.n_expert);
+                    moe_predictor->predict(il, ids.data(), ids.size(), il_next1, k_cand, seismic_pred_1, true, n_used);
+                    dispatch_layer_prefetch(il_next1, seismic_pred_1, seismic_prefetch_k);
                     if (il_next2 >= 0 && !seismic_pred_1.empty()) {
-                        moe_predictor->predict(il_next1, seismic_pred_1.data(), seismic_pred_1.size(), il_next2, std::max(1, seismic_prefetch_k / 2), seismic_pred_2, false);
-                        dispatch_layer_prefetch(il_next2, seismic_pred_2);
+                        const size_t n_chain = std::min<size_t>((size_t) n_used, seismic_pred_1.size());
+                        const int32_t k_cand2 = std::min<int32_t>(64, groups[layers[il_next2].ig].lru.n_expert);
+                        moe_predictor->predict(il_next1, seismic_pred_1.data(), n_chain, il_next2, k_cand2, seismic_pred_2, false, 0);
+                        dispatch_layer_prefetch(il_next2, seismic_pred_2, std::max(1, seismic_prefetch_k / 2));
                     }
                 }
             }

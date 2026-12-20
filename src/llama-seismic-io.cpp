@@ -171,7 +171,8 @@ struct llama_moe_predictor::impl {
         int32_t target_layer,
         int32_t k_pred,
         std::vector<int32_t> & out_experts,
-        bool record_for_eval) {
+        bool record_for_eval,
+        int32_t k_eval) {
         out_experts.clear();
         if (from_layer < 0 || from_layer >= n_layers ||
             target_layer < 0 || target_layer >= n_layers ||
@@ -222,7 +223,8 @@ struct llama_moe_predictor::impl {
         }
 
         if (record_for_eval) {
-            last_preds[(size_t) target_layer] = out_experts;
+            const size_t n_eval = (k_eval > 0) ? std::min<size_t>((size_t) k_eval, out_experts.size()) : out_experts.size();
+            last_preds[(size_t) target_layer].assign(out_experts.begin(), out_experts.begin() + n_eval);
         }
     }
 };
@@ -243,8 +245,9 @@ void llama_moe_predictor::predict(
     int32_t target_layer,
     int32_t k_pred,
     std::vector<int32_t> & out_experts,
-    bool record_for_eval) {
-    pimpl->predict(from_layer, from_experts, n_from, target_layer, k_pred, out_experts, record_for_eval);
+    bool record_for_eval,
+    int32_t k_eval) {
+    pimpl->predict(from_layer, from_experts, n_from, target_layer, k_pred, out_experts, record_for_eval, k_eval);
 }
 
 void llama_moe_predictor::reset_sequence() {
