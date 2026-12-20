@@ -89,7 +89,7 @@ struct llama_seismic_io_stats {
 };
 
 struct llama_seismic_io_config {
-    int32_t n_threads        = 4;
+    int32_t n_threads        = 8;
     size_t  ram_cache_bytes  = 512ull * 1024 * 1024; // 512 MiB Tier-2 RAM warm pool
     bool    use_direct_io    = true;
     bool    run_startup_probe = true;
